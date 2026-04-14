@@ -501,6 +501,49 @@ export async function fetchClaudeUsage(token: string, config: RequestConfig = {}
   return usage;
 }
 
+/**
+ * Parse z.ai-specific response where both session and weekly are TOKENS_LIMIT
+ * entries differentiated by the `unit` field:
+ *   unit 3 = 5-hour rolling window (session)
+ *   unit 6 = 7-day rolling window (weekly)
+ *   unit 5 = monthly web search quota (ignored for usage bars)
+ */
+export function extractZaiUsageFromPayload(data: any): UsageData | null {
+  const limitsArrays = [data?.data?.limits, data?.limits, data?.quota?.limits, data?.data?.quota?.limits];
+  const limits = limitsArrays.find((arr) => Array.isArray(arr)) as any[] | undefined;
+  if (!limits?.length) return null;
+
+  const tokensLimits = limits.filter((l: any) => String(l?.type || "").toUpperCase() === "TOKENS_LIMIT");
+
+  // unit 3 = 5-hour session window
+  const sessionEntry = tokensLimits.find((l: any) => l?.unit === 3);
+  // unit 6 = 7-day weekly window
+  const weeklyEntry = tokensLimits.find((l: any) => l?.unit === 6);
+
+  if (!sessionEntry || !weeklyEntry) return null;
+
+  const sessionPct = readPercentCandidate(sessionEntry.percentage);
+  const weeklyPct = readPercentCandidate(weeklyEntry.percentage);
+
+  if (sessionPct == null || weeklyPct == null) return null;
+
+  const parsed = normalizeUsagePair(sessionPct, weeklyPct);
+
+  const sessionReset = typeof sessionEntry.nextResetTime === "number" && sessionEntry.nextResetTime > 0
+    ? formatDuration(Math.max(0, (sessionEntry.nextResetTime - Date.now()) / 1000))
+    : undefined;
+  const weeklyReset = typeof weeklyEntry.nextResetTime === "number" && weeklyEntry.nextResetTime > 0
+    ? formatDuration(Math.max(0, (weeklyEntry.nextResetTime - Date.now()) / 1000))
+    : undefined;
+
+  return {
+    session: parsed.session,
+    weekly: parsed.weekly,
+    sessionResetsIn: sessionReset,
+    weeklyResetsIn: weeklyReset,
+  };
+}
+
 export async function fetchZaiUsage(token: string, config: FetchConfig = {}): Promise<UsageData> {
   const endpoint = (config.endpoints ?? resolveUsageEndpoints()).zai;
   if (!endpoint) return { session: 0, weekly: 0, error: "usage endpoint unavailable" };
@@ -513,6 +556,11 @@ export async function fetchZaiUsage(token: string, config: FetchConfig = {}): Pr
 
   if (!result.ok) return { session: 0, weekly: 0, error: result.error };
 
+  // Try z.ai-specific parser first (handles TOKENS_LIMIT with unit field)
+  const zaiParsed = extractZaiUsageFromPayload(result.data);
+  if (zaiParsed) return zaiParsed;
+
+  // Fallback to generic parser
   const parsed = extractUsageFromPayload(result.data);
   if (!parsed) return { session: 0, weekly: 0, error: "unrecognized response shape" };
   return parsed;

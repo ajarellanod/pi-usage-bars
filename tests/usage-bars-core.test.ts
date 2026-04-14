@@ -5,6 +5,7 @@ import {
   discoverGoogleProjectId,
   ensureFreshAuthForProviders,
   extractUsageFromPayload,
+  extractZaiUsageFromPayload,
   fetchAllUsages,
   fetchClaudeUsage,
   fetchCodexUsage,
@@ -262,7 +263,83 @@ describe("usage-bars-core network fetchers", () => {
     expect(usage.extraLimit).toBe(20);
   });
 
-  it("fetches zai usage with flexible payload parser", async () => {
+  it("parses z.ai payload with TOKENS_LIMIT differentiated by unit field", () => {
+    // Real z.ai response: two TOKENS_LIMIT entries with unit=3 (session) and unit=6 (weekly)
+    const payload = {
+      code: 200,
+      data: {
+        limits: [
+          {
+            type: "TOKENS_LIMIT",
+            unit: 3,
+            number: 5,
+            percentage: 29,
+            nextResetTime: Date.now() + 5 * 60 * 60 * 1000,
+          },
+          {
+            type: "TOKENS_LIMIT",
+            unit: 6,
+            number: 1,
+            percentage: 5,
+            nextResetTime: Date.now() + 7 * 24 * 60 * 60 * 1000,
+          },
+          {
+            type: "TIME_LIMIT",
+            unit: 5,
+            number: 1,
+            percentage: 0,
+          },
+        ],
+      },
+    };
+
+    const parsed = extractZaiUsageFromPayload(payload);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.session).toBe(29);
+    expect(parsed!.weekly).toBe(5);
+    expect(parsed!.sessionResetsIn).toBeDefined();
+    expect(parsed!.weeklyResetsIn).toBeDefined();
+  });
+
+  it("extractZaiUsageFromPayload returns null when no unit 3 or 6 TOKENS_LIMIT", () => {
+    const payload = {
+      data: {
+        limits: [
+          { type: "TIME_LIMIT", unit: 5, percentage: 50 },
+        ],
+      },
+    };
+    expect(extractZaiUsageFromPayload(payload)).toBeNull();
+  });
+
+  it("fetches zai usage with z.ai-specific TOKENS_LIMIT by unit", async () => {
+    const endpoints: UsageEndpoints = {
+      zai: "https://z.ai/usage",
+      gemini: "",
+      antigravity: "",
+      googleLoadCodeAssistEndpoints: [],
+    };
+
+    const usage = await fetchZaiUsage("token", {
+      endpoints,
+      fetchFn: async () =>
+        jsonResponse(200, {
+          data: {
+            limits: [
+              { type: "TOKENS_LIMIT", unit: 3, percentage: 29 },
+              { type: "TOKENS_LIMIT", unit: 6, percentage: 5 },
+              { type: "TIME_LIMIT", unit: 5, percentage: 0 },
+            ],
+          },
+        }),
+    });
+
+    expect(usage.session).toBe(29);
+    expect(usage.weekly).toBe(5);
+    expect(usage.error).toBeUndefined();
+  });
+
+  it("fetches zai usage falls back to generic parser when no unit-based limits", async () => {
     const endpoints: UsageEndpoints = {
       zai: "https://z.ai/usage",
       gemini: "",
@@ -277,13 +354,23 @@ describe("usage-bars-core network fetchers", () => {
           data: {
             limits: [
               { type: "TIME_LIMIT", percentage: 20 },
-              { type: "WEEKLY_LIMIT", percentage: 40 },
+              { type: "TOKENS_LIMIT", percentage: 40 },
             ],
           },
         }),
     });
 
-    expect(usage).toEqual({ session: 20, weekly: 40 });
+    expect(usage.session).toBe(20);
+    expect(usage.weekly).toBe(40);
+  });
+
+  it("fetches zai usage returns error for unrecognized shapes", async () => {
+    const endpoints: UsageEndpoints = {
+      zai: "https://z.ai/usage",
+      gemini: "",
+      antigravity: "",
+      googleLoadCodeAssistEndpoints: [],
+    };
 
     const unknown = await fetchZaiUsage("token", {
       endpoints,
