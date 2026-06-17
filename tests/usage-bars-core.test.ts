@@ -162,7 +162,7 @@ describe("usage-bars-core google buckets", () => {
       "gemini",
     );
 
-    expect(parsed).toEqual({ session: 60, weekly: 80 });
+    expect(parsed).toEqual({ session: 80, weekly: 80 });
   });
 
   it("parses antigravity buckets preferring non-thinking claude for session", () => {
@@ -177,7 +177,7 @@ describe("usage-bars-core google buckets", () => {
       "antigravity",
     );
 
-    expect(parsed).toEqual({ session: 30, weekly: 50 });
+    expect(parsed).toEqual({ session: 90, weekly: 90 });
   });
 });
 

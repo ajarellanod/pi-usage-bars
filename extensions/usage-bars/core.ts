@@ -359,7 +359,7 @@ let cachedOAuthResolver: OAuthApiKeyResolver | null = null;
 async function getDefaultOAuthResolver(): Promise<OAuthApiKeyResolver> {
   if (cachedOAuthResolver) return cachedOAuthResolver;
 
-  const mod = await import("@mariozechner/pi-ai");
+  const mod = await import("@earendil-works/pi-ai");
   if (typeof (mod as any).getOAuthApiKey !== "function") {
     throw new Error("oauth resolver unavailable");
   }
@@ -532,13 +532,16 @@ export function googleMetadata(projectId?: string) {
 }
 
 export function googleHeaders(token: string, projectId?: string) {
-  return {
+  const headers: any = {
     Authorization: `Bearer ${token}`,
     "Content-Type": "application/json",
-    "User-Agent": "google-cloud-sdk vscode_cloudshelleditor/0.1",
-    "X-Goog-Api-Client": "gl-node/22.17.0",
+    "User-Agent": "antigravity",
+    "X-Goog-Api-Client": "gl-go/antigravity",
     "Client-Metadata": JSON.stringify(googleMetadata(projectId)),
   };
+  // Explicitly do NOT add x-goog-user-project because it causes a 403 API Not Enabled error 
+  // on internal managed projects like sodium-instrument.
+  return headers;
 }
 
 export async function discoverGoogleProjectId(token: string, config: FetchConfig = {}): Promise<string | undefined> {
@@ -584,7 +587,8 @@ export function pickMostUsedBucket(buckets: any[]): any | null {
   let best: any | null = null;
   let bestUsed = -1;
   for (const bucket of buckets) {
-    const used = usedPercentFromRemainingFraction(bucket?.remainingFraction);
+    const fraction = bucket?.remainingFraction ?? bucket?.fractionRemaining ?? bucket?.remaining_fraction;
+    const used = usedPercentFromRemainingFraction(fraction);
     if (used == null) continue;
     if (used > bestUsed) {
       bestUsed = used;
@@ -595,8 +599,20 @@ export function pickMostUsedBucket(buckets: any[]): any | null {
 }
 
 export function parseGoogleQuotaBuckets(data: any, provider: "gemini" | "antigravity"): { session: number; weekly: number } | null {
+  if (provider === "antigravity" && data?.models) {
+    const models = Object.values(data.models);
+    const buckets = models
+      .filter((m: any) => m.quotaInfo)
+      .map((m: any) => ({
+        modelId: m.model || m.displayName,
+        remainingFraction: m.quotaInfo.remainingFraction
+      }));
+    const best = pickMostUsedBucket(buckets);
+    const session = usedPercentFromRemainingFraction(best?.remainingFraction);
+    if (session != null) return { session: session, weekly: -1 };
+  }
+
   const allBuckets = Array.isArray(data?.buckets) ? data.buckets : [];
-  if (!allBuckets.length) return null;
 
   const requestBuckets = allBuckets.filter((b: any) => String(b?.tokenType || "").toUpperCase() === "REQUESTS");
   const buckets = requestBuckets.length ? requestBuckets : allBuckets;
@@ -608,13 +624,13 @@ export function parseGoogleQuotaBuckets(data: any, provider: "gemini" | "antigra
 
   const primaryBucket =
     provider === "antigravity"
-      ? pickMostUsedBucket(claudeNonThinking) || pickMostUsedBucket(geminiPro) || pickMostUsedBucket(geminiFlash) || pickMostUsedBucket(buckets)
-      : pickMostUsedBucket(geminiPro) || pickMostUsedBucket(geminiFlash) || pickMostUsedBucket(buckets);
+      ? pickMostUsedBucket([...claudeNonThinking, ...geminiPro, ...geminiFlash, ...buckets])
+      : pickMostUsedBucket([...geminiPro, ...geminiFlash, ...buckets]);
 
-  const secondaryBucket = pickMostUsedBucket(geminiFlash) || pickMostUsedBucket(geminiPro) || pickMostUsedBucket(buckets);
+  const secondaryBucket = pickMostUsedBucket([...geminiFlash, ...geminiPro, ...buckets].reverse());
 
-  const session = usedPercentFromRemainingFraction(primaryBucket?.remainingFraction);
-  const weekly = usedPercentFromRemainingFraction(secondaryBucket?.remainingFraction);
+  const session = usedPercentFromRemainingFraction(primaryBucket?.remainingFraction ?? primaryBucket?.fractionRemaining ?? primaryBucket?.remaining_fraction);
+  const weekly = usedPercentFromRemainingFraction(secondaryBucket?.remainingFraction ?? secondaryBucket?.fractionRemaining ?? secondaryBucket?.remaining_fraction);
 
   if (session == null || weekly == null) return null;
   return normalizeUsagePair(session, weekly);
