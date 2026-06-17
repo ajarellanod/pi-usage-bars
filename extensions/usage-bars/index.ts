@@ -6,7 +6,7 @@
  * in the footer status bar.
  */
 
-import { DynamicBorder, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { DynamicBorder, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   Container,
   Input,
@@ -14,7 +14,7 @@ import {
   Text,
   getKeybindings,
   type Focusable,
-} from "@mariozechner/pi-tui";
+} from "@earendil-works/pi-tui";
 import {
   canShowForProvider,
   clampPercent,
@@ -380,6 +380,14 @@ export default function (pi: ExtensionAPI) {
     const staleSuffix = data.stale ? theme.fg("warning", " stale") : "";
     const warningSuffix = data.warning && !data.stale ? theme.fg("warning", " ⚠") : "";
 
+    const weeklyPart = data.weekly >= 0 ? (
+      theme.fg("muted", " W ") +
+      renderBar(theme, weekly) +
+      " " +
+      renderPercent(theme, weekly) +
+      weeklyReset
+    ) : "";
+
     const status =
       theme.fg("dim", `${label} `) +
       theme.fg("muted", "S ") +
@@ -387,11 +395,7 @@ export default function (pi: ExtensionAPI) {
       " " +
       renderPercent(theme, session) +
       sessionReset +
-      theme.fg("muted", " W ") +
-      renderBar(theme, weekly) +
-      " " +
-      renderPercent(theme, weekly) +
-      weeklyReset +
+      weeklyPart +
       staleSuffix +
       warningSuffix;
 
