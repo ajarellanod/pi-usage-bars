@@ -1,7 +1,7 @@
 {
-  "name": "pi-usage-bars",
-  "version": "0.2.1",
-  "description": "Production-ready /usage bars extension for pi (Codex, Claude, Z.AI, Gemini CLI, Antigravity)",
+  "name": "@hk_net/pi-usage-bars",
+  "version": "0.8.0",
+  "description": "Quota, balance, and spend indicators for current Pi providers",
   "keywords": [
     "pi-package",
     "pi",
@@ -9,37 +9,76 @@
     "usage",
     "codex",
     "anthropic",
-    "gemini",
-    "antigravity"
+    "zai",
+    "kimi",
+    "minimax",
+    "openrouter",
+    "deepseek",
+    "moonshot",
+    "baseten",
+    "vercel",
+    "fireworks",
+    "xai"
   ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ajarellanod/pi-usage-bars.git"
+    "url": "git+https://github.com/hknet/pi-usage-bars.git"
   },
-  "homepage": "https://github.com/ajarellanod/pi-usage-bars#readme",
+  "homepage": "https://github.com/hknet/pi-usage-bars#readme",
   "bugs": {
-    "url": "https://github.com/ajarellanod/pi-usage-bars/issues"
+    "url": "https://github.com/hknet/pi-usage-bars/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   },
   "type": "module",
   "files": [
     "extensions",
+    "docs",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
-    "test": "bun test tests/usage-bars-core.test.ts",
-    "test:all": "bun run tests/run-all.ts",
-    "prepublishOnly": "npm run test"
+    "test": "bun test tests",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test",
+    "verify:tarball": "node scripts/verify-tarball.mjs",
+    "prepublishOnly": "npm run check"
+  },
+  "engines": {
+    "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@mariozechner/pi-ai": "*",
-    "@mariozechner/pi-coding-agent": "*",
-    "@mariozechner/pi-tui": "*"
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.5.2",
+    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-tui": "1.5.2",
+    "@types/bun": "1.4.3",
+    "@types/node": "24.13.3",
+    "typescript": "5.9.3"
   },
   "pi": {
     "extensions": [
       "./extensions/usage-bars/index.ts"
-    ]
+    ],
+    "image": "https://raw.githubusercontent.com/hknet/pi-usage-bars/main/assets/usage-command.png"
   }
 }

@@ -2,29 +2,47 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import {
-  canShowForProvider,
+  clampPercent,
+  colorForPercent,
   detectProvider,
-  discoverGoogleProjectId,
-  ensureFreshAuthForProviders,
+  detectProviderRoute,
+  extractBasetenUsageFromPayload,
+  extractDeepSeekBalanceFromPayload,
+  extractFireworksSpendFromPayload,
+  extractKimiUsageFromPayload,
+  extractMiniMaxUsageFromPayload,
+  extractMoonshotBalanceFromPayload,
+  extractOpenRouterUsageFromPayloads,
   extractUsageFromPayload,
+  extractVercelCreditsFromPayload,
+  extractXaiBillingFromPayloads,
   extractZaiUsageFromPayload,
   fetchAllUsages,
   fetchClaudeUsage,
   fetchClaudeUsageWithFallback,
   fetchCodexUsage,
-  fetchGoogleUsage,
+  fetchBasetenUsage,
+  fetchDeepSeekBalance,
+  fetchFireworksUsage,
+  fetchKimiUsage,
+  fetchMiniMaxUsage,
+  fetchMoonshotBalance,
+  fetchOpenRouterUsage,
+  fetchVercelCredits,
+  fetchXaiUsage,
   fetchZaiUsage,
   formatDuration,
+  formatPercent,
+  formatQuota,
   formatResetsAt,
-  parseGoogleQuotaBuckets,
+  isProviderRoute,
   parseRetryAfterMs,
-  pickMostUsedBucket,
+  providerToPiProviderId,
   readLimitPercent,
   readPercentCandidate,
   resolveUsageEndpoints,
-  usedPercentFromRemainingFraction,
-  type AuthData,
   type FetchLike,
   type FetchResponseLike,
   type UsageEndpoints,
@@ -32,14 +50,10 @@ import {
 
 function responseHeaders(values: Record<string, string> = {}) {
   const normalized = new Map(Object.entries(values).map(([key, value]) => [key.toLowerCase(), value]));
-  return {
-    get(name: string) {
-      return normalized.get(name.toLowerCase()) ?? null;
-    },
-  };
+  return { get: (name: string) => normalized.get(name.toLowerCase()) ?? null };
 }
 
-function jsonResponse(status: number, body: any, headers: Record<string, string> = {}): FetchResponseLike {
+function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): FetchResponseLike {
   return {
     ok: status >= 200 && status < 300,
     status,
@@ -50,698 +64,920 @@ function jsonResponse(status: number, body: any, headers: Record<string, string>
 
 function invalidJsonResponse(status = 200): FetchResponseLike {
   return {
-    ok: status >= 200 && status < 300,
+    ok: true,
     status,
     headers: responseHeaders(),
-    json: async () => {
-      throw new Error("bad json");
-    },
+    json: async () => { throw new Error("bad json"); },
   };
 }
 
 function tempFile(name: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "usage-bars-"));
-  return path.join(dir, name);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "usage-bars-test-"));
+  return path.join(directory, name);
 }
 
-describe("usage-bars-core formatting", () => {
-  it("formats durations across units", () => {
+const endpoints: UsageEndpoints = {
+  zai: "https://api.z.ai/usage",
+  zaiCn: "https://open.bigmodel.cn/usage",
+  kimi: "https://api.kimi.test/usages",
+  minimax: "https://api.minimax.test/v1/token_plan/remains",
+  minimaxLegacy: "https://api.minimax.test/v1/api/openplatform/coding_plan/remains",
+  minimaxCn: "https://api.minimaxi.test/v1/token_plan/remains",
+  minimaxCnLegacy: "https://api.minimaxi.test/v1/api/openplatform/coding_plan/remains",
+  openRouterCredits: "https://openrouter.test/api/v1/credits",
+  openRouterKey: "https://openrouter.test/api/v1/key",
+  deepSeekBalance: "https://api.deepseek.test/user/balance",
+  moonshotBalance: "https://api.moonshot.test/v1/users/me/balance",
+  moonshotCnBalance: "https://api.moonshot-cn.test/v1/users/me/balance",
+  basetenUsage: "https://api.baseten.test/v1/billing/usage_summary",
+  vercelCredits: "https://ai-gateway.vercel.test/v1/credits",
+  fireworksApi: "https://api.fireworks.test/v1",
+  fireworksAccountId: undefined,
+  xaiManagementApi: "https://management-api.xai.test",
+};
+
+describe("formatting and parsing", () => {
+  it("formats durations and reset dates", () => {
     expect(formatDuration(0)).toBe("now");
     expect(formatDuration(30)).toBe("<1m");
-    expect(formatDuration(61)).toBe("1m");
     expect(formatDuration(3660)).toBe("1h 1m");
     expect(formatDuration(90000)).toBe("1d 1h");
-  });
 
-  it("formats reset date relative to fixed now and handles invalid dates", () => {
     const now = Date.parse("2026-02-18T12:00:00.000Z");
     expect(formatResetsAt("2026-02-18T13:30:00.000Z", now)).toBe("1h 30m");
-    expect(formatResetsAt("not-a-date", now)).toBe("");
-    expect(formatResetsAt("2026-02-18T11:00:00.000Z", now)).toBe("now");
+    expect(formatResetsAt("invalid", now)).toBe("");
   });
 
-  it("parses retry-after seconds and dates", () => {
+  it("parses retry-after values", () => {
     const now = Date.parse("2026-02-18T12:00:00.000Z");
     expect(parseRetryAfterMs("120", now)).toBe(120000);
     expect(parseRetryAfterMs("2026-02-18T12:05:00.000Z", now)).toBe(300000);
-    expect(parseRetryAfterMs("bad-value", now)).toBeNull();
+    expect(parseRetryAfterMs("bad", now)).toBeNull();
   });
-});
 
-describe("usage-bars-core percent parsing", () => {
-  it("parses percent candidates from fractions and percentages", () => {
+  it("parses percentages and clamps display values", () => {
     expect(readPercentCandidate(0.37)).toBe(37);
     expect(readPercentCandidate(1)).toBe(1);
     expect(readPercentCandidate(99)).toBe(99);
     expect(readPercentCandidate(101)).toBeNull();
-    expect(readPercentCandidate("50")).toBeNull();
-  });
-
-  it("reads limit percent directly or from current/remaining", () => {
     expect(readLimitPercent({ utilization: 44 })).toBe(44);
     expect(readLimitPercent({ currentValue: 30, remaining: 70 })).toBe(30);
-    expect(readLimitPercent({ currentValue: 0, remaining: 0 })).toBeNull();
+    expect(clampPercent(1000)).toBe(100);
+    expect(formatPercent(0)).toBe("0%");
+    expect(formatPercent(0.2)).toBe("<1%");
+    expect(formatPercent(0.6)).toBe("1%");
+    expect(formatPercent(42.4)).toBe("42%");
+    expect(formatPercent(150)).toBe("100%");
+    expect(formatPercent(Number.NaN)).toBe("0%");
+    expect(formatQuota({ used: 21, limit: 50, unit: "USD" })).toBe("$21.00 / $50.00");
+    expect(formatQuota({ used: 21, limit: 50, unit: "USD" }, true)).toBe("$21/$50");
+    expect(formatQuota({ used: 21.375, limit: 50, unit: "EUR" }, true)).toBe("€21.38/€50");
+    expect(formatQuota({ used: 12_500, limit: 50_000, unit: "USD" }, true)).toBe("$12.5K/$50K");
+    expect(formatQuota({ used: 512, limit: 2048 })).toBe("512 / 2,048");
+    expect(formatQuota({ used: 512, limit: 2048 }, true)).toBe("512/2,048");
+    expect(formatQuota({ used: 1_250_000, limit: 4_000_000 }, true)).toBe("1.3M/4M");
+    expect(formatQuota({ used: 3, limit: 10, unit: "credits" })).toBe("3 credits / 10 credits");
+    expect(colorForPercent(69)).toBe("success");
+    expect(colorForPercent(70)).toBe("warning");
+    expect(colorForPercent(90)).toBe("error");
   });
-});
 
-describe("usage-bars-core payload extraction", () => {
-  it("extracts usage from typed limits arrays", () => {
-    const payload = {
-      data: {
-        limits: [
-          { type: "TIME_LIMIT", usage_percent: 25 },
-          { type: "TOKENS_LIMIT", currentValue: 20, remaining: 80 },
-        ],
-      },
-    };
+  it("extracts generic usage payloads", () => {
+    expect(extractUsageFromPayload({
+      data: { limits: [
+        { type: "TIME_LIMIT", usage_percent: 25 },
+        { type: "TOKENS_LIMIT", currentValue: 20, remaining: 80 },
+      ] },
+    })).toEqual({ session: 25, weekly: 20 });
 
-    expect(extractUsageFromPayload(payload)).toEqual({ session: 25, weekly: 20 });
-  });
-
-  it("extracts usage from fallback fields", () => {
-    const payload = {
+    expect(extractUsageFromPayload({
       rate_limit: {
         primary_window: { used_percent: 35 },
         secondary_window: { used_percent: 45 },
       },
-    };
-
-    expect(extractUsageFromPayload(payload)).toEqual({ session: 35, weekly: 45 });
-  });
-
-  it("returns null for unknown payload shape", () => {
+    })).toEqual({ session: 35, weekly: 45 });
     expect(extractUsageFromPayload({ nope: true })).toBeNull();
   });
 });
 
-describe("usage-bars-core google buckets", () => {
-  it("converts remaining fraction to used percent", () => {
-    expect(usedPercentFromRemainingFraction(0.25)).toBe(75);
-    expect(usedPercentFromRemainingFraction(-1)).toBe(100);
-    expect(usedPercentFromRemainingFraction(5)).toBe(0);
-    expect(usedPercentFromRemainingFraction("x")).toBeNull();
-  });
-
-  it("picks the most used bucket", () => {
-    const selected = pickMostUsedBucket([
-      { remainingFraction: 0.6, id: "a" },
-      { remainingFraction: 0.1, id: "b" },
-      { remainingFraction: 0.4, id: "c" },
-    ]);
-    expect(selected?.id).toBe("b");
-  });
-
-  it("parses gemini buckets with provider-specific preferences", () => {
-    const parsed = parseGoogleQuotaBuckets(
-      {
-        buckets: [
-          { tokenType: "REQUESTS", modelId: "gemini-2.5-pro", remainingFraction: 0.4 },
-          { tokenType: "REQUESTS", modelId: "gemini-2.5-flash", remainingFraction: 0.2 },
-        ],
-      },
-      "gemini",
-    );
-
-    expect(parsed).toEqual({ session: 60, weekly: 80 });
-  });
-
-  it("parses antigravity buckets preferring non-thinking claude for session", () => {
-    const parsed = parseGoogleQuotaBuckets(
-      {
-        buckets: [
-          { tokenType: "REQUESTS", modelId: "claude-3.7-sonnet", remainingFraction: 0.7 },
-          { tokenType: "REQUESTS", modelId: "gemini-2.5-pro", remainingFraction: 0.1 },
-          { tokenType: "REQUESTS", modelId: "gemini-2.5-flash", remainingFraction: 0.5 },
-        ],
-      },
-      "antigravity",
-    );
-
-    expect(parsed).toEqual({ session: 30, weekly: 50 });
-  });
-});
-
-describe("usage-bars-core provider detection and visibility", () => {
-  it("detects known providers only", () => {
+describe("current Pi provider compatibility", () => {
+  it("detects supported current providers", () => {
     expect(detectProvider({ provider: "openai-codex" })).toBe("codex");
-    expect(detectProvider({ provider: "google-gemini-cli" })).toBe("gemini");
-    expect(detectProvider("gpt-4.1")).toBeNull();
-    expect(detectProvider({ provider: "openai" })).toBeNull();
+    expect(detectProvider({ provider: "anthropic" })).toBe("claude");
+    expect(detectProvider({ provider: "zai" })).toBe("zai");
+    expect(detectProvider({ provider: "zai-coding-cn" })).toBe("zai-cn");
+    expect(detectProvider({ provider: "kimi-coding" })).toBe("kimi");
+    expect(detectProvider({ provider: "minimax" })).toBe("minimax");
+    expect(detectProvider({ provider: "minimax-cn" })).toBe("minimax-cn");
+    expect(detectProvider({ provider: "openrouter" })).toBe("openrouter");
+    expect(detectProvider({ provider: "deepseek" })).toBe("deepseek");
+    expect(detectProvider({ provider: "moonshotai" })).toBe("moonshot");
+    expect(detectProvider({ provider: "moonshotai-cn" })).toBe("moonshot-cn");
+    expect(detectProvider({ provider: "baseten" })).toBe("baseten");
+    expect(detectProvider({ provider: "vercel-ai-gateway" })).toBe("vercel");
+    expect(detectProvider({ provider: "fireworks" })).toBe("fireworks");
+    expect(detectProvider({ provider: "xai" })).toBe("xai");
+    expect(detectProvider({ provider: "google-gemini-cli" })).toBeNull();
+    expect(detectProvider({ provider: "google-antigravity" })).toBeNull();
+    expect(detectProvider({ provider: "typesafe" })).toBeNull();
+    expect(detectProvider({ provider: "xiaomi-token-plan-cn" })).toBeNull();
   });
 
-  it("checks whether provider usage can be shown", () => {
-    const auth: AuthData = {
-      "openai-codex": { access: "a" },
-      anthropic: { access: "b" },
-      zai: { key: "c" },
-      "google-gemini-cli": { access: "d" },
-    };
-    const endpoints: UsageEndpoints = {
-      zai: "https://z.ai",
-      gemini: "https://gemini",
-      antigravity: "",
-      googleLoadCodeAssistEndpoints: [],
-    };
+  it("detects every built-in Pi model of a supported provider on its default route", () => {
+    const supported = [
+      "openai-codex",
+      "anthropic",
+      "zai",
+      "zai-coding-cn",
+      "kimi-coding",
+      "minimax",
+      "minimax-cn",
+      "openrouter",
+      "deepseek",
+      "moonshotai",
+      "moonshotai-cn",
+      "baseten",
+      "vercel-ai-gateway",
+      "fireworks",
+      "xai",
+    ] as const;
+    const builtin = getBuiltinProviders() as readonly string[];
+    for (const providerId of supported) {
+      expect(builtin).toContain(providerId);
+      const expected = detectProvider({ provider: providerId });
+      expect(expected).not.toBeNull();
+      const models = getBuiltinModels(providerId);
+      expect(models.length).toBeGreaterThan(0);
+      for (const model of models) {
+        expect(`${model.id} ${model.baseUrl} → ${detectProvider(model)}`)
+          .toBe(`${model.id} ${model.baseUrl} → ${expected}`);
+      }
+    }
+  });
 
-    expect(canShowForProvider("codex", auth, endpoints)).toBe(true);
-    expect(canShowForProvider("antigravity", auth, endpoints)).toBe(false);
-    expect(canShowForProvider("zai", auth, { ...endpoints, zai: "" })).toBe(false);
+  it("ignores supported provider IDs routed through another host", () => {
+    expect(detectProvider({ provider: "anthropic", baseUrl: "https://api.anthropic.com" })).toBe("claude");
+    expect(detectProvider({ provider: "anthropic", baseUrl: "https://API.Anthropic.com./v1" })).toBe("claude");
+    expect(detectProvider({ provider: "anthropic", baseUrl: "http://localhost:4000" })).toBeNull();
+    expect(detectProvider({ provider: "anthropic", baseUrl: "https://litellm.example.com/anthropic" })).toBeNull();
+    expect(detectProvider({ provider: "openai-codex", baseUrl: "https://proxy.example.com/backend-api" })).toBeNull();
+    expect(detectProvider({ provider: "zai", baseUrl: "https://api.z.ai.example.com/api/coding/paas/v4" })).toBeNull();
+  });
+
+  it("accepts documented OpenRouter regional endpoints only for OpenRouter", () => {
+    expect(detectProvider({ provider: "openrouter", baseUrl: "https://us.openrouter.ai/api/v1" })).toBe("openrouter");
+    expect(detectProvider({ provider: "openrouter", baseUrl: "https://evilopenrouter.ai/api/v1" })).toBeNull();
+  });
+
+  it("credits supported gateways with the model's own credential", () => {
+    expect(detectProviderRoute({ provider: "openrouter", baseUrl: "https://openrouter.ai/api/v1" }))
+      .toEqual({ provider: "openrouter", credential: "provider" });
+    expect(detectProviderRoute({ provider: "anthropic", baseUrl: "https://openrouter.ai/api" }))
+      .toEqual({ provider: "openrouter", credential: "model" });
+    expect(detectProviderRoute({ provider: "anthropic", baseUrl: "https://us.openrouter.ai/api/v1" }))
+      .toEqual({ provider: "openrouter", credential: "model" });
+    expect(detectProviderRoute({ provider: "my-gateway", baseUrl: "https://ai-gateway.vercel.sh" }))
+      .toEqual({ provider: "vercel", credential: "model" });
+    expect(detectProviderRoute({ provider: "openrouter", baseUrl: "https://ai-gateway.vercel.sh" }))
+      .toEqual({ provider: "vercel", credential: "model" });
+    expect(detectProviderRoute({ provider: "my-gateway", baseUrl: "https://evilopenrouter.ai/api/v1" })).toBeNull();
+    expect(detectProviderRoute({ provider: "my-gateway", baseUrl: "https://api.anthropic.com" })).toBeNull();
+    expect(detectProviderRoute({ provider: "my-gateway" })).toBeNull();
+  });
+
+  it("keeps provider-ID detection when the route is unknown", () => {
+    expect(isProviderRoute("claude", undefined)).toBe(true);
+    expect(isProviderRoute("claude", "")).toBe(true);
+    expect(isProviderRoute("claude", "   ")).toBe(true);
+    expect(isProviderRoute("claude", "not a url")).toBe(true);
+    expect(detectProvider({ provider: "anthropic", baseUrl: "" })).toBe("claude");
+  });
+
+  it("maps usage keys to Pi provider IDs", () => {
+    expect(providerToPiProviderId("codex")).toBe("openai-codex");
+    expect(providerToPiProviderId("claude")).toBe("anthropic");
+    expect(providerToPiProviderId("zai-cn")).toBe("zai-coding-cn");
+    expect(providerToPiProviderId("kimi")).toBe("kimi-coding");
+    expect(providerToPiProviderId("minimax")).toBe("minimax");
+    expect(providerToPiProviderId("minimax-cn")).toBe("minimax-cn");
+    expect(providerToPiProviderId("openrouter")).toBe("openrouter");
+    expect(providerToPiProviderId("deepseek")).toBe("deepseek");
+    expect(providerToPiProviderId("moonshot")).toBe("moonshotai");
+    expect(providerToPiProviderId("moonshot-cn")).toBe("moonshotai-cn");
+    expect(providerToPiProviderId("baseten")).toBe("baseten");
+    expect(providerToPiProviderId("vercel")).toBe("vercel-ai-gateway");
+    expect(providerToPiProviderId("fireworks")).toBe("fireworks");
+    expect(providerToPiProviderId("xai")).toBe("pi-usage-bars-xai-management");
+  });
+
+  it("resolves global and China endpoint overrides", () => {
+    expect(resolveUsageEndpoints({
+      PI_ZAI_USAGE_ENDPOINT: "https://global.example/usage",
+      PI_ZAI_CODING_CN_USAGE_ENDPOINT: "https://cn.example/usage",
+      PI_KIMI_USAGE_ENDPOINT: "https://kimi.example/usage",
+      PI_MINIMAX_USAGE_ENDPOINT: "https://minimax.example/usage",
+      PI_MINIMAX_LEGACY_USAGE_ENDPOINT: "https://minimax.example/legacy",
+      PI_MINIMAX_CN_USAGE_ENDPOINT: "https://minimax-cn.example/usage",
+      PI_MINIMAX_CN_LEGACY_USAGE_ENDPOINT: "https://minimax-cn.example/legacy",
+      PI_OPENROUTER_CREDITS_ENDPOINT: "https://openrouter.example/credits",
+      PI_OPENROUTER_KEY_ENDPOINT: "https://openrouter.example/key",
+      PI_DEEPSEEK_BALANCE_ENDPOINT: "https://deepseek.example/balance",
+      PI_MOONSHOT_BALANCE_ENDPOINT: "https://moonshot.example/balance",
+      PI_MOONSHOT_CN_BALANCE_ENDPOINT: "https://moonshot-cn.example/balance",
+      PI_BASETEN_USAGE_ENDPOINT: "https://baseten.example/usage",
+      PI_VERCEL_AI_GATEWAY_CREDITS_ENDPOINT: "https://vercel.example/credits",
+      PI_FIREWORKS_API_ENDPOINT: "https://fireworks.example/v1",
+      PI_FIREWORKS_ACCOUNT_ID: "my-account",
+      PI_XAI_MANAGEMENT_API_ENDPOINT: "https://management.xai.example",
+    } as NodeJS.ProcessEnv)).toEqual({
+      zai: "https://global.example/usage",
+      zaiCn: "https://cn.example/usage",
+      kimi: "https://kimi.example/usage",
+      minimax: "https://minimax.example/usage",
+      minimaxLegacy: "https://minimax.example/legacy",
+      minimaxCn: "https://minimax-cn.example/usage",
+      minimaxCnLegacy: "https://minimax-cn.example/legacy",
+      openRouterCredits: "https://openrouter.example/credits",
+      openRouterKey: "https://openrouter.example/key",
+      deepSeekBalance: "https://deepseek.example/balance",
+      moonshotBalance: "https://moonshot.example/balance",
+      moonshotCnBalance: "https://moonshot-cn.example/balance",
+      basetenUsage: "https://baseten.example/usage",
+      vercelCredits: "https://vercel.example/credits",
+      fireworksApi: "https://fireworks.example/v1",
+      fireworksAccountId: "my-account",
+      xaiManagementApi: "https://management.xai.example",
+    });
   });
 });
 
-describe("usage-bars-core network fetchers", () => {
-  it("discovers google project id from env before network", async () => {
-    let calls = 0;
-    const fetchFn: FetchLike = async () => {
-      calls += 1;
-      return jsonResponse(200, {});
-    };
-
-    const id = await discoverGoogleProjectId("token", {
-      fetchFn,
-      env: { GOOGLE_CLOUD_PROJECT: "proj-from-env" } as any,
-      endpoints: resolveUsageEndpoints({} as any),
-    });
-
-    expect(id).toBe("proj-from-env");
-    expect(calls).toBe(0);
-  });
-
-  it("discovers google project id from loadCodeAssist fallback endpoints", async () => {
-    const calls: string[] = [];
-    const fetchFn: FetchLike = async (url) => {
-      calls.push(url);
-      if (url.startsWith("https://cloudcode-pa.googleapis.com/")) {
-        return jsonResponse(500, { error: true });
-      }
-      return jsonResponse(200, { cloudaicompanionProject: { id: "project-2" } });
-    };
-
-    const id = await discoverGoogleProjectId("token", {
-      fetchFn,
-      env: {} as any,
-      endpoints: {
-        zai: "",
-        gemini: "",
-        antigravity: "",
-        googleLoadCodeAssistEndpoints: [
-          "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-          "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
-        ],
-      },
-    });
-
-    expect(id).toBe("project-2");
-    expect(calls.length).toBe(2);
-  });
-
-  it("fetches codex usage and handles http/json failures", async () => {
-    const ok = await fetchCodexUsage("token", {
-      fetchFn: async () =>
-        jsonResponse(200, {
-          rate_limit: {
-            primary_window: { used_percent: 42, reset_after_seconds: 120 },
-            secondary_window: { used_percent: 73, reset_after_seconds: 240 },
-          },
-        }),
-    });
-
-    expect(ok).toMatchObject({ session: 42, weekly: 73, sessionResetsIn: "2m", weeklyResetsIn: "4m" });
-
-    const badHttp = await fetchCodexUsage("token", { fetchFn: async () => jsonResponse(401, {}) });
-    expect(badHttp.error).toBe("HTTP 401");
-
-    const badJson = await fetchCodexUsage("token", { fetchFn: async () => invalidJsonResponse() });
-    expect(badJson.error).toBe("invalid JSON response");
-  });
-
-  it("fetches claude usage with extra spend", async () => {
-    const usage = await fetchClaudeUsage("token", {
-      fetchFn: async () =>
-        jsonResponse(200, {
-          five_hour: { utilization: 55, resets_at: "2026-02-18T13:00:00.000Z" },
-          seven_day: { utilization: 22, resets_at: "2026-02-19T13:00:00.000Z" },
-          extra_usage: { is_enabled: true, used_credits: 7.5, monthly_limit: 20 },
-        }),
-    });
-
-    expect(usage.session).toBe(55);
-    expect(usage.weekly).toBe(22);
-    expect(usage.extraSpend).toBe(7.5);
-    expect(usage.extraLimit).toBe(20);
-    expect(usage.sessionResetsAt).toBe("2026-02-18T13:00:00.000Z");
-  });
-
-  it("refreshes claude oauth token after a 429 and retries once", async () => {
-    const auth: AuthData = {
-      anthropic: {
-        access: "stale-token",
-        refresh: "refresh-token",
-        expires: 9999999999999,
-      },
-    };
-
-    const cacheFile = tempFile("usage-cache.json");
-    const authFile = tempFile("auth.json");
-    const tokensSeen: string[] = [];
-
-    const result = await fetchClaudeUsageWithFallback({
-      auth,
-      authFile,
-      cacheFile,
-      persist: false,
+describe("provider fetchers", () => {
+  it("fetches Baseten current-month usage through its Pi-resolved API key", async () => {
+    let request: { url: string; authorization: string | null } | undefined;
+    const usage = await fetchBasetenUsage("token", {
+      endpoints,
       nowMs: Date.parse("2026-02-18T12:00:00.000Z"),
-      oauthResolver: async () => ({
-        apiKey: "ignored",
-        newCredentials: {
-          access: "fresh-token",
-          refresh: "refresh-token-2",
-          expires: 9999999999999,
-        },
-      }),
-      fetchFn: async (_url, init) => {
-        const token = String((init?.headers as any)?.Authorization || "").replace("Bearer ", "");
-        tokensSeen.push(token);
-
-        if (token === "stale-token") {
-          return jsonResponse(429, { error: true }, { "retry-after": "0" });
-        }
-
+      fetchFn: async (url, init) => {
+        request = { url, authorization: new Headers(init?.headers).get("authorization") };
         return jsonResponse(200, {
-          five_hour: { utilization: 61, resets_at: "2026-02-18T14:00:00.000Z" },
-          seven_day: { utilization: 19, resets_at: "2026-02-20T12:00:00.000Z" },
+          dedicated_usage: { credits_used: 1.25 },
+          training_usage: null,
+          model_apis_usage: { credits_used: 3.5 },
         });
       },
     });
-
-    expect(tokensSeen).toEqual(["stale-token", "fresh-token"]);
-    expect(result.auth?.anthropic?.access).toBe("fresh-token");
-    expect(result.usage).toMatchObject({ session: 61, weekly: 19 });
-    expect(result.usage.error).toBeUndefined();
+    expect(usage).toMatchObject({
+      quotaHidden: true,
+      accountUsage: { amount: 4.75, unit: "credits", label: "Credits used this month" },
+    });
+    expect(request).toEqual({
+      url: "https://api.baseten.test/v1/billing/usage_summary?start_date=2026-02-01T00%3A00%3A00.000Z&end_date=2026-02-18T12%3A00%3A00.000Z",
+      authorization: "Bearer token",
+    });
+    expect(extractBasetenUsageFromPayload({ model_apis_usage: { subtotal: 4 } })).toBeNull();
+    expect((await fetchBasetenUsage("token", { endpoints, fetchFn: async () => jsonResponse(403, {}) })).error)
+      .toBe("HTTP 403");
   });
 
-  it("returns stale cached claude usage during 429 cooldown", async () => {
-    const auth: AuthData = {
-      anthropic: {
-        access: "claude-token",
-        refresh: "refresh-token",
-        expires: 9999999999999,
+  it("discovers one Fireworks account and fetches current-month rated spend", async () => {
+    const urls: string[] = [];
+    const usage = await fetchFireworksUsage("fireworks-key", {
+      endpoints,
+      nowMs: Date.parse("2026-09-24T12:00:00.000Z"),
+      fetchFn: async (url, init) => {
+        urls.push(url);
+        expect(init?.headers).toMatchObject({ Authorization: "Bearer fireworks-key" });
+        if (url.includes("/accounts?pageSize=")) {
+          return jsonResponse(200, {
+            accounts: [{ name: "accounts/test-account" }],
+            // Fireworks has been observed returning 0 with one usable account.
+            totalSize: 0,
+          });
+        }
+        return jsonResponse(200, { lineItems: [
+          { totalCost: { currencyCode: "USD", units: "1", nanos: 500_000_000 } },
+          { totalCost: { currencyCode: "USD", units: "2", nanos: 250_000_000 } },
+        ], usageBuckets: [] });
       },
-    };
-
-    const cacheFile = tempFile("usage-cache.json");
-    const authFile = tempFile("auth.json");
-
-    const first = await fetchClaudeUsageWithFallback({
-      auth,
-      authFile,
-      cacheFile,
-      persist: false,
-      nowMs: Date.parse("2026-02-18T12:00:00.000Z"),
-      fetchFn: async () =>
-        jsonResponse(200, {
-          five_hour: { utilization: 45, resets_at: "2026-02-18T13:00:00.000Z" },
-          seven_day: { utilization: 12, resets_at: "2026-02-20T12:00:00.000Z" },
-        }),
     });
+    expect(usage).toMatchObject({
+      quotaHidden: true,
+      accountSpend: { unit: "USD", monthly: 3.75 },
+    });
+    expect(urls).toEqual([
+      "https://api.fireworks.test/v1/accounts?pageSize=200",
+      "https://api.fireworks.test/v1/accounts/test-account/billing/summary?startTime=2026-09-01T00%3A00%3A00.000Z&endTime=2026-09-25T00%3A00%3A00.000Z",
+    ]);
+    expect(extractFireworksSpendFromPayload({ lineItems: [] })).toMatchObject({
+      accountSpend: { unit: "USD", monthly: 0 },
+    });
+    expect(extractFireworksSpendFromPayload({ lineItems: [
+      { totalCost: { currencyCode: "USD", units: "1", nanos: 0 } },
+      { totalCost: { currencyCode: "EUR", units: "1", nanos: 0 } },
+    ] })).toBeNull();
+    expect(extractFireworksSpendFromPayload({
+      lineItems: [{ totalCost: { currencyCode: "USD", units: "not-a-number" } }],
+    })).toBeNull();
+    expect(extractFireworksSpendFromPayload({ usageBuckets: [] })).toBeNull();
+  });
 
-    expect(first.usage).toMatchObject({ session: 45, weekly: 12 });
+  it("retries transient Fireworks failures once and respects cancellation", async () => {
+    let accountAttempts = 0;
+    let billingAttempts = 0;
+    const recovered = await fetchFireworksUsage("token", {
+      endpoints,
+      fetchFn: async (url) => {
+        if (url.includes("/accounts?pageSize=")) {
+          accountAttempts += 1;
+          if (accountAttempts === 1) return jsonResponse(503, {}, { "retry-after": "0" });
+          return jsonResponse(200, {
+            accounts: [{ name: "accounts/test-account" }],
+            totalSize: 1,
+          });
+        }
+        billingAttempts += 1;
+        if (billingAttempts === 1) return jsonResponse(429, {}, { "retry-after": "0" });
+        return jsonResponse(200, { lineItems: [] });
+      },
+    });
+    expect(recovered).toMatchObject({ accountSpend: { unit: "USD", monthly: 0 } });
+    expect({ accountAttempts, billingAttempts }).toEqual({ accountAttempts: 2, billingAttempts: 2 });
 
-    const second = await fetchClaudeUsageWithFallback({
-      auth,
-      authFile,
-      cacheFile,
-      persist: false,
-      nowMs: Date.parse("2026-02-18T12:10:00.000Z"),
-      oauthResolver: async () => ({
-        apiKey: "ignored",
-        newCredentials: {
-          access: "refreshed-token",
-          refresh: "refresh-token-2",
-          expires: 9999999999999,
+    let exhaustedAttempts = 0;
+    const exhausted = await fetchFireworksUsage("token", {
+      endpoints,
+      fetchFn: async () => {
+        exhaustedAttempts += 1;
+        return jsonResponse(503, {}, { "retry-after": "0" });
+      },
+    });
+    expect(exhausted.error).toBe("account discovery: HTTP 503");
+    expect(exhaustedAttempts).toBe(2);
+
+    const controller = new AbortController();
+    let cancelledAttempts = 0;
+    const cancelled = await fetchFireworksUsage("token", {
+      endpoints,
+      signal: controller.signal,
+      fetchFn: async () => {
+        cancelledAttempts += 1;
+        controller.abort();
+        return jsonResponse(503, {}, { "retry-after": "60" });
+      },
+    });
+    expect(cancelled.error).toBe("account discovery: request cancelled");
+    expect(cancelledAttempts).toBe(1);
+  });
+
+  it("requires and validates a Fireworks account override when multiple accounts are accessible", async () => {
+    const accountsPayload = {
+      accounts: [{ name: "accounts/team-a" }, { name: "accounts/team-b" }],
+      totalSize: 2,
+    };
+    const fetchFn: FetchLike = async (url) => url.includes("/accounts?pageSize=")
+      ? jsonResponse(200, accountsPayload)
+      : jsonResponse(200, { lineItems: [] });
+
+    expect((await fetchFireworksUsage("token", { endpoints, fetchFn })).error)
+      .toBe("multiple Fireworks accounts; set PI_FIREWORKS_ACCOUNT_ID");
+    expect((await fetchFireworksUsage("token", {
+      endpoints: { ...endpoints, fireworksAccountId: "missing" },
+      fetchFn,
+    })).error).toBe("PI_FIREWORKS_ACCOUNT_ID is not accessible with this key");
+    expect(await fetchFireworksUsage("token", {
+      endpoints: { ...endpoints, fireworksAccountId: "accounts/team-b" },
+      fetchFn,
+    })).toMatchObject({ accountSpend: { unit: "USD", monthly: 0 } });
+  });
+
+  it("validates a team-scoped xAI Management Key and fetches billing values", async () => {
+    const urls: string[] = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      urls.push(url);
+      expect(init?.headers).toMatchObject({ Authorization: "Bearer management-key" });
+      if (url.endsWith("/auth/management-keys/validation")) {
+        return jsonResponse(200, { scope: "SCOPE_TEAM", scopeId: "team-id" });
+      }
+      if (url.endsWith("/prepaid/balance")) {
+        return jsonResponse(200, { total: { val: "-1457" }, changes: [] });
+      }
+      return jsonResponse(200, { coreInvoice: { totalWithCorr: { val: "32" } } });
+    };
+    const usage = await fetchXaiUsage("management-key", { endpoints, fetchFn });
+    expect(usage).toMatchObject({
+      quotaHidden: true,
+      accountBalance: { amount: 14.57, unit: "USD", label: "Prepaid balance" },
+      accountSpend: { unit: "USD", monthly: 0.32 },
+    });
+    expect(urls).toEqual([
+      "https://management-api.xai.test/auth/management-keys/validation",
+      "https://management-api.xai.test/v1/billing/teams/team-id/prepaid/balance",
+      "https://management-api.xai.test/v1/billing/teams/team-id/postpaid/invoice/preview",
+    ]);
+    expect(extractXaiBillingFromPayloads(
+      { total: { val: "-100" } },
+      { coreInvoice: { totalWithCorr: { val: "25" } } },
+    )).toMatchObject({
+      accountBalance: { amount: 1 },
+      accountSpend: { monthly: 0.25 },
+    });
+  });
+
+  it("rejects organization-scoped xAI keys and tolerates one unavailable billing endpoint", async () => {
+    const organizationKey = await fetchXaiUsage("token", {
+      endpoints,
+      fetchFn: async () => jsonResponse(200, { scope: "SCOPE_ORGANIZATION", scopeId: "org-id" }),
+    });
+    expect(organizationKey.error).toBe("xAI Management Key must be team-scoped");
+
+    const partial = await fetchXaiUsage("token", {
+      endpoints,
+      fetchFn: async (url) => {
+        if (url.endsWith("/validation")) {
+          return jsonResponse(200, { scope: "SCOPE_TEAM", scopeId: "team-id" });
+        }
+        if (url.endsWith("/prepaid/balance")) return jsonResponse(403, {});
+        return jsonResponse(200, { coreInvoice: { totalWithCorr: { val: "75" } } });
+      },
+    });
+    expect(partial).toMatchObject({
+      accountSpend: { unit: "USD", monthly: 0.75 },
+      warning: "prepaid balance unavailable (HTTP 403)",
+    });
+    expect(extractXaiBillingFromPayloads({}, {})).toBeNull();
+  });
+
+  it("fetches Vercel AI Gateway balance and lifetime spend through its Pi-resolved key", async () => {
+    let request: { url: string; authorization: string | null } | undefined;
+    const usage = await fetchVercelCredits("vercel-key", {
+      endpoints,
+      fetchFn: async (url, init) => {
+        request = { url, authorization: new Headers(init?.headers).get("authorization") };
+        return jsonResponse(200, { balance: "95.50", total_used: "4.50" });
+      },
+    });
+    expect(usage).toMatchObject({
+      quotaHidden: true,
+      accountBalance: { amount: 95.5, unit: "USD", label: "Balance" },
+      accountSpend: { unit: "USD", lifetime: 4.5 },
+    });
+    expect(request).toEqual({
+      url: endpoints.vercelCredits,
+      authorization: "Bearer vercel-key",
+    });
+    expect(extractVercelCreditsFromPayload({ total_used: "1.25" })).toMatchObject({
+      quotaHidden: true,
+      accountSpend: { unit: "USD", lifetime: 1.25 },
+    });
+    expect(extractVercelCreditsFromPayload({ balance: "not-a-number" })).toBeNull();
+    expect((await fetchVercelCredits("token", { endpoints, fetchFn: async () => jsonResponse(401, {}) })).error)
+      .toBe("HTTP 401");
+  });
+
+  it("fetches Codex usage and handles HTTP/JSON failures", async () => {
+    const usage = await fetchCodexUsage("token", {
+      fetchFn: async () => jsonResponse(200, {
+        rate_limit: {
+          primary_window: { used_percent: 42, reset_after_seconds: 120 },
+          secondary_window: { used_percent: 73, reset_after_seconds: 240 },
         },
       }),
-      fetchFn: async () => jsonResponse(429, { error: true }, { "retry-after": "0" }),
     });
+    expect(usage).toMatchObject({ session: 42, weekly: 73, sessionResetsIn: "2m", weeklyResetsIn: "4m" });
 
-    expect(second.usage.session).toBe(45);
-    expect(second.usage.weekly).toBe(12);
-    expect(second.usage.stale).toBe(true);
-    expect(second.usage.warning).toContain("retry in");
-    expect(second.usage.error).toBeUndefined();
+    const teamUsage = await fetchCodexUsage("token", {
+      fetchFn: async () => jsonResponse(200, {
+        plan_type: "team",
+        rate_limit: {
+          primary_window: {
+            used_percent: 72,
+            limit_window_seconds: 604800,
+            reset_after_seconds: 573719,
+          },
+          secondary_window: null,
+        },
+      }),
+    });
+    expect(teamUsage).toMatchObject({
+      session: 0,
+      weekly: 72,
+      sessionHidden: true,
+      weeklyResetsIn: "6d 15h",
+    });
+    expect(teamUsage.weeklyHidden).toBeUndefined();
+    expect(teamUsage.sessionResetsIn).toBeUndefined();
+
+    expect((await fetchCodexUsage("token", { fetchFn: async () => jsonResponse(401, {}) })).error).toBe("HTTP 401");
+    expect((await fetchCodexUsage("token", { fetchFn: async () => invalidJsonResponse() })).error).toBe("invalid JSON response");
   });
 
-  it("reuses recent claude cache across concurrent callers", async () => {
-    const auth: AuthData = {
-      anthropic: {
-        access: "claude-token",
-        refresh: "refresh-token",
-        expires: 9999999999999,
-      },
-    };
+  it("fetches Claude OAuth usage with extra spend", async () => {
+    const usage = await fetchClaudeUsage("token", {
+      fetchFn: async () => jsonResponse(200, {
+        five_hour: { utilization: 55, resets_at: "2026-02-18T13:00:00.000Z" },
+        seven_day: { utilization: 22, resets_at: "2026-02-19T13:00:00.000Z" },
+        extra_usage: { is_enabled: true, used_credits: 7.5, monthly_limit: 20 },
+      }),
+    });
+    expect(usage).toMatchObject({ session: 55, weekly: 22, extraSpend: 7.5, extraLimit: 20 });
+  });
 
-    const cacheFile = tempFile("usage-cache.json");
-    const authFile = tempFile("auth.json");
+  it("returns stale cached Claude usage during a 429 cooldown", async () => {
+    const cacheFile = tempFile("claude-cache.json");
+    const first = await fetchClaudeUsageWithFallback("token", {
+      cacheFile,
+      nowMs: Date.parse("2026-02-18T12:00:00.000Z"),
+      fetchFn: async () => jsonResponse(200, {
+        five_hour: { utilization: 45, resets_at: "2026-02-18T13:00:00.000Z" },
+        seven_day: { utilization: 12, resets_at: "2026-02-20T12:00:00.000Z" },
+      }),
+    });
+    expect(first).toMatchObject({ session: 45, weekly: 12 });
+
+    const second = await fetchClaudeUsageWithFallback("token", {
+      cacheFile,
+      nowMs: Date.parse("2026-02-18T12:10:00.000Z"),
+      fetchFn: async () => jsonResponse(429, {}, { "retry-after": "0" }),
+    });
+    expect(second).toMatchObject({ session: 45, weekly: 12, stale: true });
+    expect(second.warning).toContain("retry in");
+  });
+
+  it("shares a fresh Claude cache across concurrent callers", async () => {
+    const cacheFile = tempFile("shared-cache.json");
     let calls = 0;
-
     const fetchFn: FetchLike = async () => {
       calls += 1;
-      await new Promise((resolve) => setTimeout(resolve, 75));
-      return jsonResponse(200, {
-        five_hour: { utilization: 52, resets_at: "2026-02-18T13:00:00.000Z" },
-        seven_day: { utilization: 28, resets_at: "2026-02-20T12:00:00.000Z" },
-      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return jsonResponse(200, { five_hour: { utilization: 52 }, seven_day: { utilization: 28 } });
     };
-
+    const config = {
+      cacheFile,
+      nowMs: Date.parse("2026-02-18T12:00:00.000Z"),
+      fetchFn,
+    };
     const [one, two] = await Promise.all([
-      fetchClaudeUsageWithFallback({
-        auth,
-        authFile,
-        cacheFile,
-        persist: false,
-        nowMs: Date.parse("2026-02-18T12:00:00.000Z"),
-        fetchFn,
-      }),
-      fetchClaudeUsageWithFallback({
-        auth,
-        authFile,
-        cacheFile,
-        persist: false,
-        nowMs: Date.parse("2026-02-18T12:00:00.000Z"),
-        fetchFn,
-      }),
+      fetchClaudeUsageWithFallback("token", config),
+      fetchClaudeUsageWithFallback("token", config),
     ]);
-
     expect(calls).toBe(1);
-    expect(one.usage).toMatchObject({ session: 52, weekly: 28 });
-    expect(two.usage).toMatchObject({ session: 52, weekly: 28 });
+    expect(one).toMatchObject({ session: 52, weekly: 28 });
+    expect(two).toMatchObject({ session: 52, weekly: 28 });
   });
 
-  it("parses z.ai payload with TOKENS_LIMIT differentiated by unit field", () => {
-    const now = Date.now();
+  it("parses and fetches Kimi For Coding quota windows", async () => {
     const payload = {
-      code: 200,
-      data: {
-        limits: [
-          {
-            type: "TOKENS_LIMIT",
-            unit: 3,
-            number: 5,
-            percentage: 29,
-            nextResetTime: now + 5 * 60 * 60 * 1000,
-          },
-          {
-            type: "TOKENS_LIMIT",
-            unit: 6,
-            number: 1,
-            percentage: 5,
-            nextResetTime: now + 7 * 24 * 60 * 60 * 1000,
-          },
-          {
-            type: "TIME_LIMIT",
-            unit: 5,
-            number: 1,
-            percentage: 0,
-          },
-        ],
+      usage: {
+        limit: "2048",
+        used: "512",
+        remaining: "1536",
+        resetTime: "2026-01-09T15:23:13.716839300Z",
       },
+      limits: [{
+        window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+        detail: {
+          limit: "200",
+          used: "50",
+          remaining: "150",
+          resetTime: "2026-01-06T13:33:02.717479433Z",
+        },
+      }],
     };
-
-    const parsed = extractZaiUsageFromPayload(payload, now);
-    expect(parsed).not.toBeNull();
-    expect(parsed!.session).toBe(29);
-    expect(parsed!.weekly).toBe(5);
-    expect(parsed!.sessionResetsIn).toBeDefined();
-    expect(parsed!.weeklyResetsIn).toBeDefined();
-  });
-
-  it("extractZaiUsageFromPayload returns null when no unit 3 or 6 TOKENS_LIMIT", () => {
-    const payload = {
-      data: {
-        limits: [
-          { type: "TIME_LIMIT", unit: 5, percentage: 50 },
-        ],
-      },
-    };
-    expect(extractZaiUsageFromPayload(payload)).toBeNull();
-  });
-
-  it("fetches zai usage with z.ai-specific TOKENS_LIMIT by unit", async () => {
-    const endpoints: UsageEndpoints = {
-      zai: "https://z.ai/usage",
-      gemini: "",
-      antigravity: "",
-      googleLoadCodeAssistEndpoints: [],
-    };
-
-    const usage = await fetchZaiUsage("token", {
-      endpoints,
-      fetchFn: async () =>
-        jsonResponse(200, {
-          data: {
-            limits: [
-              { type: "TOKENS_LIMIT", unit: 3, percentage: 29 },
-              { type: "TOKENS_LIMIT", unit: 6, percentage: 5 },
-              { type: "TIME_LIMIT", unit: 5, percentage: 0 },
-            ],
-          },
-        }),
+    expect(extractKimiUsageFromPayload(payload)).toMatchObject({
+      session: 25,
+      weekly: 25,
+      sessionQuota: { used: 50, limit: 200 },
+      weeklyQuota: { used: 512, limit: 2048 },
+      sessionLabel: "5-hour",
+      weeklyLabel: "Weekly",
     });
 
-    expect(usage.session).toBe(29);
-    expect(usage.weekly).toBe(5);
+    let requestHeaders: HeadersInit | undefined;
+    const usage = await fetchKimiUsage("sk-kimi-test", {
+      endpoints,
+      fetchFn: async (url, init) => {
+        expect(url).toBe(endpoints.kimi);
+        requestHeaders = init?.headers;
+        return jsonResponse(200, payload);
+      },
+    });
+    expect(usage).toMatchObject({ session: 25, weekly: 25 });
+    expect(requestHeaders).toMatchObject({ Authorization: "Bearer sk-kimi-test", "User-Agent": "KimiCLI/1.5" });
+  });
+
+  it("parses MiniMax model-remains and multi-service responses", () => {
+    const now = Date.parse("2026-02-18T12:00:00.000Z");
+    const modelRemains = extractMiniMaxUsageFromPayload({ data: { model_remains: [{
+      model_name: "MiniMax-M2",
+      current_interval_total_count: "100",
+      current_interval_usage_count: "60",
+      end_time: (now + 3600000) / 1000,
+      current_weekly_total_count: 1000,
+      current_weekly_usage_count: 750,
+      weekly_end_time: (now + 86400000) / 1000,
+    }] } }, now);
+    expect(modelRemains).toMatchObject({
+      session: 40,
+      weekly: 25,
+      // usage_count is the remaining count, so used = total - usage_count.
+      sessionQuota: { used: 40, limit: 100 },
+      weeklyQuota: { used: 250, limit: 1000 },
+      sessionLabel: "Interval",
+      weeklyHidden: false,
+      sessionResetsIn: "1h",
+      weeklyResetsIn: "1d",
+    });
+
+    expect(extractMiniMaxUsageFromPayload({ data: { services: [
+      { service_type: "standard", window_type: "rolling", usage: 30, limit: 100 },
+      { service_type: "standard", window_type: "weekly", percent: "45" },
+      { service_type: "highspeed", window_type: "rolling", percent: 55 },
+    ] } })).toMatchObject({ session: 55, weekly: 45, weeklyHidden: false });
+
+    const counted = extractMiniMaxUsageFromPayload({ data: { services: [
+      { service_type: "standard", window_type: "rolling", usage: 30, limit: 100 },
+    ] } });
+    expect(counted?.sessionQuota).toEqual({ used: 30, limit: 100 });
+    expect(counted?.weeklyQuota).toBeUndefined();
+  });
+
+  it("uses separate MiniMax Global and China endpoints with legacy fallback", async () => {
+    const urls: string[] = [];
+    const fetchFn: FetchLike = async (url) => {
+      urls.push(url);
+      if (url.endsWith("token_plan/remains")) return jsonResponse(404, {});
+      return jsonResponse(200, { data: { model_remains: [{
+        current_interval_remaining_percent: 80,
+        current_weekly_remaining_percent: 70,
+      }] } });
+    };
+    expect(await fetchMiniMaxUsage("global", "minimax", { endpoints, fetchFn })).toMatchObject({
+      session: 20,
+      weekly: 30,
+    });
+    expect(await fetchMiniMaxUsage("china", "minimax-cn", { endpoints, fetchFn })).toMatchObject({
+      session: 20,
+      weekly: 30,
+    });
+    expect(urls).toEqual([
+      endpoints.minimax,
+      endpoints.minimaxLegacy,
+      endpoints.minimaxCn,
+      endpoints.minimaxCnLegacy,
+    ]);
+  });
+
+  it("renders a MiniMax Credits-only key as a balance without manufacturing quota", async () => {
+    const usage = await fetchMiniMaxUsage("credits-only", "minimax", {
+      endpoints: { ...endpoints, minimaxLegacy: endpoints.minimax },
+      fetchFn: async () => jsonResponse(200, {
+        base_resp: { status_code: 2062, status_msg: "no active token plan subscription" },
+        data: { points_balance: "5000" },
+      }),
+    });
+    expect(usage).toMatchObject({
+      session: 0,
+      weekly: 0,
+      quotaHidden: true,
+      accountBalance: { amount: 5000, unit: "credits", label: "Credit balance" },
+    });
     expect(usage.error).toBeUndefined();
   });
 
-  it("fetches zai usage falls back to generic parser when no unit-based limits", async () => {
-    const endpoints: UsageEndpoints = {
-      zai: "https://z.ai/usage",
-      gemini: "",
-      antigravity: "",
-      googleLoadCodeAssistEndpoints: [],
-    };
-
-    const usage = await fetchZaiUsage("token", {
-      endpoints,
-      fetchFn: async () =>
-        jsonResponse(200, {
-          data: {
-            limits: [
-              { type: "TIME_LIMIT", percentage: 20 },
-              { type: "TOKENS_LIMIT", percentage: 40 },
-            ],
-          },
-        }),
-    });
-
-    expect(usage.session).toBe(20);
-    expect(usage.weekly).toBe(40);
-  });
-
-  it("fetches zai usage returns error for unrecognized shapes", async () => {
-    const endpoints: UsageEndpoints = {
-      zai: "https://z.ai/usage",
-      gemini: "",
-      antigravity: "",
-      googleLoadCodeAssistEndpoints: [],
-    };
-
-    const unknown = await fetchZaiUsage("token", {
-      endpoints,
-      fetchFn: async () => jsonResponse(200, { nope: true }),
-    });
-    expect(unknown.error).toBe("unrecognized response shape");
-  });
-
-  it("fetches google usage and falls back to generic parser", async () => {
-    const usage = await fetchGoogleUsage(
-      "token",
-      "https://google-endpoint",
-      "project-123",
-      "gemini",
-      {
-        fetchFn: async (_url) =>
-          jsonResponse(200, {
-            data: { usage: { session: 61, weekly: 72 } },
-          }),
-      },
-    );
-
-    expect(usage).toEqual({ session: 61, weekly: 72 });
-  });
-
-  it("returns explicit error when google project id cannot be discovered", async () => {
-    const usage = await fetchGoogleUsage("token", "https://google-endpoint", undefined, "gemini", {
-      fetchFn: async () => jsonResponse(500, {}),
-      env: {} as any,
-      endpoints: {
-        zai: "",
-        gemini: "https://google-endpoint",
-        antigravity: "",
-        googleLoadCodeAssistEndpoints: ["https://discover"],
-      },
-    });
-
-    expect(usage.error).toBe("missing projectId (try /login again)");
-  });
-
-  it("refreshes expired oauth credentials before usage requests", async () => {
-    const auth: AuthData = {
-      "google-gemini-cli": {
-        access: "expired-token",
-        refresh: "refresh-token",
-        projectId: "proj-a",
-        expires: 1,
-      },
-    };
-
-    const refreshed = await ensureFreshAuthForProviders(["google-gemini-cli"], {
-      auth,
-      nowMs: 10_000,
-      persist: false,
-      oauthResolver: async (providerId) => {
-        expect(providerId).toBe("google-gemini-cli");
-        return {
-          apiKey: "ignored",
-          newCredentials: {
-            access: "fresh-token",
-            refresh: "refresh-token",
-            projectId: "proj-a",
-            expires: 999_999,
-          },
-        };
-      },
-    });
-
-    expect(refreshed.changed).toBe(true);
-    expect(refreshed.refreshErrors["google-gemini-cli"]).toBeUndefined();
-    expect(refreshed.auth?.["google-gemini-cli"]?.access).toBe("fresh-token");
-  });
-
-  it("uses refreshed oauth token in fetchAllUsages", async () => {
-    const auth: AuthData = {
-      "google-gemini-cli": {
-        access: "expired-token",
-        refresh: "refresh-token",
-        projectId: "proj-a",
-        expires: 1,
-      },
-    };
-
-    const all = await fetchAllUsages({
-      auth,
-      env: {} as any,
-      persist: false,
-      oauthResolver: async () => ({
-        apiKey: "ignored",
-        newCredentials: {
-          access: "fresh-token",
-          refresh: "refresh-token",
-          projectId: "proj-a",
-          expires: 999_999,
-        },
+  it("treats MiniMax status 2062 as an account state rather than an API error", async () => {
+    const usage = await fetchMiniMaxUsage("empty", "minimax", {
+      endpoints: { ...endpoints, minimaxLegacy: endpoints.minimax },
+      fetchFn: async () => jsonResponse(200, {
+        base_resp: { status_code: 2062, status_msg: "no active token plan subscription" },
       }),
-      endpoints: {
-        zai: "",
-        gemini: "https://google/quota/gemini",
-        antigravity: "",
-        googleLoadCodeAssistEndpoints: [],
-      },
-      fetchFn: async (_url, init) => {
-        const authHeader = String((init?.headers as any)?.Authorization || "");
-        expect(authHeader).toContain("fresh-token");
-        return jsonResponse(200, {
-          buckets: [{ tokenType: "REQUESTS", modelId: "gemini-pro", remainingFraction: 0.2 }],
-        });
-      },
     });
-
-    expect(all.gemini).toEqual({ session: 80, weekly: 80 });
+    expect(usage).toMatchObject({
+      session: 0,
+      weekly: 0,
+      quotaHidden: true,
+      notice: "No active Token Plan · check Credit balance in the MiniMax console",
+    });
+    expect(usage.error).toBeUndefined();
   });
 
-  it("surfaces oauth refresh failures with explicit error", async () => {
-    const auth: AuthData = {
-      "google-antigravity": {
-        access: "expired-token",
-        refresh: "refresh-token",
-        projectId: "proj-b",
-        expires: 1,
-      },
-    };
-
-    const all = await fetchAllUsages({
-      auth,
-      env: {} as any,
-      persist: false,
-      oauthResolver: async () => {
-        throw new Error("refresh boom");
-      },
-      endpoints: {
-        zai: "",
-        gemini: "",
-        antigravity: "https://google/quota/antigravity",
-        googleLoadCodeAssistEndpoints: [],
-      },
-      fetchFn: async () => jsonResponse(200, {}),
-    });
-
-    expect(all.antigravity?.error).toContain("auth refresh failed");
+  it("hides MiniMax weekly quota when the API does not supply it", () => {
+    expect(extractMiniMaxUsageFromPayload({ data: { model_remains: [{
+      current_interval_total_count: 100,
+      current_interval_usage_count: 25,
+      current_weekly_total_count: 0,
+      current_weekly_usage_count: 0,
+      current_weekly_remaining_percent: 100,
+      current_weekly_status: 3,
+    }] } })).toMatchObject({ session: 75, weekly: 0, weeklyHidden: true });
   });
 
-  it("fetches all available providers in parallel-friendly orchestration", async () => {
-    const auth: AuthData = {
-      "openai-codex": { access: "codex-token" },
-      anthropic: { access: "claude-token" },
-      zai: { key: "zai-key" },
-      "google-gemini-cli": { access: "gemini-token", projectId: "proj-a" },
-      "google-antigravity": { access: "ag-token", projectId: "proj-b" },
-    };
+  it("parses OpenRouter balance and spend without manufacturing a percentage", () => {
+    const usage = extractOpenRouterUsageFromPayloads(
+      { data: { total_credits: 50, total_usage: 12.345678 } },
+      { data: {
+        limit: null,
+        limit_remaining: null,
+        usage: 9,
+        usage_daily: 0.25,
+        usage_weekly: 1.5,
+        usage_monthly: 4.75,
+      } },
+    );
+    expect(usage).toMatchObject({
+      session: 0,
+      weekly: 0,
+      quotaHidden: true,
+      accountBalance: { amount: 37.654322, unit: "USD", label: "Balance" },
+      accountSpend: { unit: "USD", daily: 0.25, weekly: 1.5, monthly: 4.75, lifetime: 9 },
+    });
+  });
 
-    const endpoints: UsageEndpoints = {
-      zai: "https://z.ai/usage",
-      gemini: "https://google/quota/gemini",
-      antigravity: "https://google/quota/antigravity",
-      googleLoadCodeAssistEndpoints: [],
-    };
+  it("renders an OpenRouter per-key credit limit as a real usage bar", () => {
+    expect(extractOpenRouterUsageFromPayloads(undefined, { data: {
+      limit: 20,
+      limit_remaining: 5,
+      usage: 15,
+      usage_daily: 1,
+      usage_weekly: 3,
+      usage_monthly: 7,
+    } })).toMatchObject({
+      session: 75,
+      sessionQuota: { used: 15, limit: 20, unit: "USD" },
+      quotaHidden: false,
+      weeklyHidden: true,
+      sessionLabel: "Key limit",
+    });
+  });
 
+  it("fetches both OpenRouter APIs and tolerates one unavailable endpoint", async () => {
+    const urls: string[] = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      urls.push(url);
+      expect(init?.headers).toMatchObject({ Authorization: "Bearer sk-or-test" });
+      if (url === endpoints.openRouterCredits) {
+        return jsonResponse(200, { data: { total_credits: 25, total_usage: 5 } });
+      }
+      return jsonResponse(503, {});
+    };
+    const usage = await fetchOpenRouterUsage("sk-or-test", { endpoints, fetchFn });
+    expect(usage).toMatchObject({
+      quotaHidden: true,
+      accountBalance: { amount: 20, unit: "USD" },
+    });
+    expect(urls.sort()).toEqual([endpoints.openRouterCredits, endpoints.openRouterKey].sort());
+  });
+
+  it("parses and fetches DeepSeek balance components", async () => {
+    const payload = {
+      is_available: true,
+      balance_infos: [{
+        currency: "CNY",
+        total_balance: "110.00",
+        granted_balance: "10.00",
+        topped_up_balance: "100.00",
+      }],
+    };
+    expect(extractDeepSeekBalanceFromPayload(payload)).toMatchObject({
+      quotaHidden: true,
+      accountBalance: { amount: 110, unit: "CNY", label: "Total balance" },
+      accountBalanceDetails: [
+        { amount: 100, unit: "CNY", label: "Topped up" },
+        { amount: 10, unit: "CNY", label: "Granted" },
+      ],
+    });
+
+    const usage = await fetchDeepSeekBalance("deepseek-key", {
+      endpoints,
+      fetchFn: async (url, init) => {
+        expect(url).toBe(endpoints.deepSeekBalance);
+        expect(init?.headers).toMatchObject({ Authorization: "Bearer deepseek-key" });
+        return jsonResponse(200, payload);
+      },
+    });
+    expect(usage.accountBalance?.amount).toBe(110);
+  });
+
+  it("parses and routes Moonshot Global and China balances", async () => {
+    const payload = { code: 0, data: {
+      available_balance: 49.58894,
+      voucher_balance: 46.58893,
+      cash_balance: 3.00001,
+    } };
+    expect(extractMoonshotBalanceFromPayload(payload, "moonshot")).toMatchObject({
+      quotaHidden: true,
+      accountBalance: { amount: 49.58894, unit: "USD", label: "Available balance" },
+      accountBalanceDetails: [
+        { amount: 3.00001, unit: "USD", label: "Cash" },
+        { amount: 46.58893, unit: "USD", label: "Voucher" },
+      ],
+    });
+    expect(extractMoonshotBalanceFromPayload(payload, "moonshot-cn")?.accountBalance?.unit).toBe("CNY");
+
+    const urls: string[] = [];
+    const fetchFn: FetchLike = async (url) => {
+      urls.push(url);
+      return jsonResponse(200, payload);
+    };
+    await fetchMoonshotBalance("global", "moonshot", { endpoints, fetchFn });
+    await fetchMoonshotBalance("china", "moonshot-cn", { endpoints, fetchFn });
+    expect(urls).toEqual([endpoints.moonshotBalance, endpoints.moonshotCnBalance]);
+  });
+
+  it("warns when a financial balance is unavailable or exhausted", () => {
+    expect(extractDeepSeekBalanceFromPayload({
+      is_available: false,
+      balance_infos: [{ currency: "USD", total_balance: "0" }],
+    })?.warning).toContain("not currently available");
+    expect(extractMoonshotBalanceFromPayload({
+      data: { available_balance: 0, voucher_balance: 0, cash_balance: 0 },
+    })?.warning).toContain("exhausted");
+  });
+
+  it("parses ZAI unit-based limits", () => {
+    const now = Date.now();
+    const usage = extractZaiUsageFromPayload({ data: { limits: [
+      { type: "TOKENS_LIMIT", unit: 3, percentage: 29, nextResetTime: now + 3600000 },
+      { type: "TOKENS_LIMIT", unit: 6, percentage: 5, nextResetTime: now + 86400000 },
+    ] } }, now);
+    expect(usage).toMatchObject({ session: 29, weekly: 5 });
+  });
+
+  it("parses credit-based ZAI plan limits", () => {
+    const now = Date.now();
+    const usage = extractZaiUsageFromPayload({ data: { limits: [
+      { type: "CREDIT_LIMIT", unit: 3, percentage: 42, nextResetTime: now + 3600000 },
+      { type: "CREDIT_LIMIT", unit: 6, percentage: 17, nextResetTime: now + 86400000 },
+    ] } }, now);
+    expect(usage).toMatchObject({
+      session: 42,
+      weekly: 17,
+      sessionResetsIn: "1h",
+      weeklyResetsIn: "1d",
+    });
+  });
+
+  it("uses separate ZAI Global and China endpoints", async () => {
+    const urls: string[] = [];
+    const fetchFn: FetchLike = async (url) => {
+      urls.push(url);
+      return jsonResponse(200, { data: { limits: [
+        { type: "TOKENS_LIMIT", unit: 3, percentage: 20 },
+        { type: "TOKENS_LIMIT", unit: 6, percentage: 40 },
+      ] } });
+    };
+    await fetchZaiUsage("global", "zai", { endpoints, fetchFn });
+    await fetchZaiUsage("china", "zai-cn", { endpoints, fetchFn });
+    expect(urls).toEqual([endpoints.zai, endpoints.zaiCn]);
+  });
+
+  it("cancels requests through an external signal", async () => {
+    const controller = new AbortController();
+    const fetchFn: FetchLike = async (_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+    });
+    const pending = fetchCodexUsage("token", { fetchFn, signal: controller.signal, timeoutMs: 0 });
+    controller.abort();
+    expect((await pending).error).toBe("request cancelled");
+  });
+});
+
+describe("all-provider orchestration", () => {
+  it("hides the expected Moonshot regional failure for Pi's shared environment key", async () => {
+    const fetchFn: FetchLike = async (url) => url === endpoints.moonshotBalance
+      ? jsonResponse(200, { data: { available_balance: 12, voucher_balance: 2, cash_balance: 10 } })
+      : jsonResponse(401, {});
+    const usage = await fetchAllUsages(
+      { moonshot: "shared", "moonshot-cn": "shared" },
+      { endpoints, fetchFn },
+    );
+    expect(usage.moonshot?.accountBalance?.amount).toBe(12);
+    expect(usage["moonshot-cn"]).toBeNull();
+  });
+
+  it("fetches configured providers and leaves missing providers hidden", async () => {
     const fetchFn: FetchLike = async (url) => {
       if (url.includes("chatgpt.com")) {
-        return jsonResponse(200, {
-          rate_limit: {
-            primary_window: { used_percent: 11 },
-            secondary_window: { used_percent: 22 },
-          },
-        });
+        return jsonResponse(200, { rate_limit: {
+          primary_window: { used_percent: 11 },
+          secondary_window: { used_percent: 22 },
+        } });
       }
-
       if (url.includes("anthropic")) {
-        return jsonResponse(200, {
-          five_hour: { utilization: 33 },
-          seven_day: { utilization: 44 },
-        });
+        return jsonResponse(200, { five_hour: { utilization: 33 }, seven_day: { utilization: 44 } });
       }
-
-      if (url.includes("z.ai")) {
-        return jsonResponse(200, { usage: { session: 55, weekly: 66 } });
-      }
-
-      if (url.includes("gemini")) {
-        return jsonResponse(200, {
-          buckets: [{ tokenType: "REQUESTS", modelId: "gemini-pro", remainingFraction: 0.2 }],
-        });
-      }
-
-      return jsonResponse(200, {
-        buckets: [{ tokenType: "REQUESTS", modelId: "claude-3.7-sonnet", remainingFraction: 0.4 }],
-      });
+      return jsonResponse(200, { data: { limits: [
+        { type: "TOKENS_LIMIT", unit: 3, percentage: 55 },
+        { type: "TOKENS_LIMIT", unit: 6, percentage: 66 },
+      ] } });
     };
 
-    const all = await fetchAllUsages({ auth, endpoints, fetchFn, env: {} as any, cacheFile: tempFile("all-usage-cache.json") });
-
-    expect(all.codex).toEqual({ session: 11, weekly: 22, sessionResetsIn: undefined, weeklyResetsIn: undefined });
-    expect(all.claude).toMatchObject({ session: 33, weekly: 44, sessionResetsIn: undefined, weeklyResetsIn: undefined });
-    expect(all.zai).toEqual({ session: 55, weekly: 66 });
-    expect(all.gemini).toEqual({ session: 80, weekly: 80 });
-    expect(all.antigravity).toEqual({ session: 60, weekly: 60 });
+    const usage = await fetchAllUsages(
+      { codex: "a", claude: "b", "zai-cn": "c" },
+      { endpoints, fetchFn, cacheFile: tempFile("all-cache.json") },
+    );
+    expect(usage.codex).toMatchObject({ session: 11, weekly: 22 });
+    expect(usage.claude).toMatchObject({ session: 33, weekly: 44 });
+    expect(usage.zai).toBeNull();
+    expect(usage["zai-cn"]).toMatchObject({ session: 55, weekly: 66 });
   });
 });
